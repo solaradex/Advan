@@ -1,5 +1,7 @@
 # Treasury integration checkpoint — 2026-10-26
 
+> Historical snapshot. For current PostgreSQL storage, Supabase authentication and open execution requirements, see [the current guide](TREASURY-MVP.md).
+
 ## Purpose
 
 This checkpoint captures the current Treasury governance implementation and defines the verification gate before any runtime integration is enabled. It is a source-code checkpoint, not a claim that the Treasury flow is production-ready.

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createApp } from "../src/http/app.js";
-import { TreasuryStore } from "../src/treasury/store.js";
+import { existsSync } from "node:fs";
 import type { TreasuryPolicy } from "../src/treasury/policy.js";
 import { FakeJupiter, orderResponse, testConfig, toolContext } from "./helpers.js";
 
@@ -26,7 +26,8 @@ describe("treasury HTTP authorization", () => {
   let server: Server | undefined;
   let directory = "";
   let storePath = "";
-  let approvalId = "";
+  const approvalId = "556209d0-d910-4107-904d-1abe0b4308aa";
+  const rpc = vi.fn();
   let port = 0;
   let originalFetch: typeof fetch;
 
@@ -38,10 +39,17 @@ describe("treasury HTTP authorization", () => {
     vi.stubEnv("SUPABASE_URL", "https://example.supabase.co");
     vi.stubEnv("SUPABASE_ANON_KEY", "test-anon-key");
 
-    const store = new TreasuryStore(storePath);
-    store.putPolicy(policy);
-    approvalId = store.createApproval("intent-1", policy.id).id;
-
+    vi.stubEnv("SUPABASE_SECRET_KEY", "sb_secret_server");
+    vi.stubEnv("SUPABASE_SERVICE_ROLE_KEY", undefined);
+    rpc.mockReset().mockImplementation((name, args) => {
+      if (name === "treasury_list_reviews") return Response.json([]);
+      if (name === "treasury_get_policy") return Response.json({ policy, version: 1 });
+      if (name === "treasury_decide_review") return Response.json({
+        id: args.p_id, policyId: policy.id, policyVersion: 1, intentId: "intent-1",
+        requestedAt: new Date().toISOString(), status: args.p_status, decidedBy: args.p_actor,
+      });
+      throw new Error("Unexpected database request");
+    });
     originalFetch = globalThis.fetch;
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       if (String(input).endsWith("/auth/v1/user")) {
@@ -64,6 +72,13 @@ describe("treasury HTTP authorization", () => {
         });
       }
 
+      const base = "https://example.supabase.co/rest/v1/rpc/";
+      if (String(input).startsWith(base)) {
+        const headers = new Headers(init?.headers);
+        expect(headers.get("apikey")).toBe("sb_secret_server");
+        expect(headers.has("Authorization")).toBe(false);
+        return rpc(String(input).slice(base.length), JSON.parse(String(init?.body)));
+      }
       return originalFetch(input, init);
     });
 
@@ -95,6 +110,8 @@ describe("treasury HTTP authorization", () => {
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
 
+    expect(existsSync(storePath)).toBe(false);
+    expect(existsSync(storePath + ".audit.jsonl")).toBe(false);
     if (directory) rmSync(directory, { recursive: true, force: true });
   });
 
@@ -156,12 +173,9 @@ describe("treasury HTTP authorization", () => {
     expect(result.status).toBe("approved");
     expect(result.decidedBy).toBe("approver-user");
 
-    const persisted = new TreasuryStore(storePath)
-      .listApprovals()
-      .find((approval) => approval.id === approvalId);
-
-    expect(persisted?.decidedBy).toBe("approver-user");
-    expect(persisted?.decidedBy).not.toBe("forged-user");
+    expect(rpc).toHaveBeenCalledWith("treasury_decide_review", {
+      p_id: approvalId, p_status: "approved", p_actor: "approver-user", p_reason: "HTTP security test",
+    });
   });
 
   it("allows administrators to read treasury policies", async () => {
@@ -170,5 +184,32 @@ describe("treasury HTTP authorization", () => {
 
     const result = await response.json() as TreasuryPolicy;
     expect(result.id).toBe("ops-v1");
+  });
+
+  it("does not open a local store when server credentials are missing", async () => {
+    vi.stubEnv("SUPABASE_SECRET_KEY", undefined);
+    const response = await request("/v1/treasury/policies/ops-v1", "admin", "PUT", policy);
+    expect(response.status).toBe(503);
+    expect(rpc).not.toHaveBeenCalled();
+  });
+
+  it("fails closed without exposing database errors", async () => {
+    rpc.mockResolvedValueOnce(Response.json({ message: "private details" }, { status: 500 }));
+    const response = await request("/v1/treasury/approvals", "approver");
+    expect(response.status).toBe(503);
+    expect(await response.text()).not.toContain("private details");
+  });
+
+  it("reports decision conflicts without a second write", async () => {
+    rpc.mockResolvedValueOnce(Response.json({ code: "55000" }, { status: 400 }));
+    const response = await request(`/v1/treasury/approvals/${approvalId}/decision`, "approver", "POST", { status: "approved" });
+    expect(response.status).toBe(409);
+    expect(rpc).toHaveBeenCalledTimes(1);
+  });
+
+  it("denies approver evaluation and malformed policy updates before querying PostgreSQL", async () => {
+    expect((await request("/v1/treasury/evaluate", "approver", "POST", {})).status).toBe(403);
+    expect((await request("/v1/treasury/policies/ops-v1", "admin", "PUT", { ...policy, approvalAboveUsd: -10 })).status).toBe(400);
+    expect(rpc).not.toHaveBeenCalled();
   });
 });

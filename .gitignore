@@ -15,3 +15,5 @@ devnet-payer.json
 *.pem
 .DS_Store
 *.tsbuildinfo
+/data/
+*.audit.jsonl

@@ -8,3 +8,5 @@ coverage
 *.keypair
 *.keypair.json
 devnet-payer.json
+/data/
+*.audit.jsonl

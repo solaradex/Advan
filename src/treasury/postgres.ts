@@ -1,3 +1,6 @@
+import { z } from "zod";
+import type { TreasuryPolicy, TreasuryIntent, TreasuryEvaluation } from "./policy.js";
+import { policySchema, reviewSchema, type StoredEvaluation } from "./governance.js";
 import type { BoundExecutionIntent } from "./executionGuard.js";
 import { executionDigest } from "./executionGuard.js";
 
@@ -13,40 +16,123 @@ export interface PgApproval {
 }
 export interface TreasuryPgConfig { supabaseUrl: string; serviceRoleKey: string; }
 
+export class TreasuryConflict extends Error {}
+
 /** Server-only PostgREST adapter. Never construct this in browser code. */
 export class TreasuryPgAdapter {
   private readonly base: string;
   constructor(config: TreasuryPgConfig) {
-    if (!config.supabaseUrl.startsWith("https://") || !config.serviceRoleKey.trim()) {
-      throw new Error("Treasury PostgreSQL adapter requires a Supabase HTTPS URL and service-role key");
+    const url = new URL(config.supabaseUrl.trim());
+    const key = config.serviceRoleKey.trim();
+    if (url.protocol !== "https:" || url.username || url.password || url.pathname !== "/"
+        || url.search || url.hash || !key || key.startsWith("sb_publishable_")) {
+      throw new Error("Invalid treasury database configuration");
     }
-    this.base = config.supabaseUrl.replace(/\/$/, "");
-    this.key = config.serviceRoleKey;
+    this.base = url.origin;
+    this.key = key;
   }
+  static fromEnv(): TreasuryPgAdapter {
+    const serviceRoleKey = process.env.SUPABASE_SECRET_KEY?.trim() || process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+    if (!serviceRoleKey || serviceRoleKey === process.env.SUPABASE_ANON_KEY?.trim()) {
+      throw new Error("Treasury database unconfigured");
+    }
+    return new TreasuryPgAdapter({ supabaseUrl: process.env.SUPABASE_URL ?? "", serviceRoleKey });
+  }
+
   private readonly key: string;
   private async request<T>(path: string, init: RequestInit = {}): Promise<T> {
     const response = await fetch(`${this.base}/rest/v1/${path}`, {
       ...init,
+      redirect: "error",
       headers: {
         apikey: this.key,
-        Authorization: `Bearer ${this.key}`,
+        // New Supabase secret keys are opaque, legacy service_role keys are JWTs.
+        ...(!this.key.startsWith("sb_secret_") ? { Authorization: `Bearer ${this.key}` } : {}),
         "Content-Type": "application/json",
-        ...(init.headers ?? {}),
       },
-      signal: AbortSignal.timeout(10_000),
+      signal: init.signal ?? AbortSignal.timeout(10_000),
     });
     if (!response.ok) {
-      const detail = (await response.text()).slice(0, 500);
-      throw new Error(`Treasury database request failed (${response.status}): ${detail}`);
+      const error = await response.json().catch(() => null) as { code?: string } | null;
+      if (["23505", "40001", "55000"].includes(error?.code ?? "")) {
+        throw new TreasuryConflict("Treasury state conflict");
+      }
+      throw new Error("Treasury database unavailable");
     }
-    if (response.status === 204) return undefined as T;
     return await response.json() as T;
+  }
+
+  async checkStorage(): Promise<void> {
+    const result = await this.request<unknown>("rpc/treasury_list_reviews", {
+      method: "POST", body: JSON.stringify({ p_limit: 0, p_offset: 0 }), signal: AbortSignal.timeout(2000),
+    });
+    z.array(z.never()).length(0).parse(result);
+  }
+
+  private rpc(name: string, args: Record<string, unknown>): Promise<unknown> {
+    return this.request("rpc/" + name, { method: "POST", body: JSON.stringify(args) });
+  }
+
+  async putPolicy(policy: TreasuryPolicy, actor: string) {
+    const result = await this.rpc("treasury_put_policy", { p_policy: policy, p_actor: actor });
+    return z.object({ saved: z.literal(true), policyId: z.literal(policy.id), version: z.number().int().positive() }).parse(result);
+  }
+
+  async getPolicy(id: string) {
+    const result = await this.rpc("treasury_get_policy", { p_id: id });
+    const row = z.object({ policy: policySchema, version: z.number().int().positive() }).nullable().parse(result);
+    if (row && row.policy.id !== id) throw new Error("Unexpected treasury policy");
+    return row;
+  }
+
+  async recordEvaluation(intent: TreasuryIntent, evaluation: TreasuryEvaluation, version: number, actor: string) {
+    const result = await this.rpc("treasury_record_evaluation", {
+      p_policy_id: evaluation.policyId, p_version: version, p_intent: intent,
+      p_evaluation: evaluation, p_actor: actor,
+    }) as StoredEvaluation;
+    if (result?.intentId !== evaluation.intentId || result.policyId !== evaluation.policyId ||
+        result.policyVersion !== version || result.decision !== evaluation.decision) {
+      throw new Error("Invalid evaluation response");
+    }
+    if (result.decision === "approval_required") reviewSchema.parse(result.approval);
+    return result;
+  }
+
+  async listReviews(limit: number, offset: number) {
+    const result = await this.rpc("treasury_list_reviews", { p_limit: limit, p_offset: offset });
+    return reviewSchema.array().parse(result);
+  }
+
+  async decideReview(id: string, status: "approved" | "rejected", actor: string, reason?: string) {
+    const result = reviewSchema.parse(await this.rpc("treasury_decide_review", {
+      p_id: id, p_status: status, p_actor: actor, p_reason: reason ?? null,
+    }));
+    if (result.id !== id || result.decidedBy !== actor || result.status !== status) throw new Error("Invalid decision");
+    return result;
+  }
+
+  async importArchive(digest: string, archive: unknown) {
+    return z.object({ alreadyImported: z.boolean(), importedPolicies: z.number().optional() })
+      .parse(await this.rpc("treasury_import_archive", { p_digest: digest, p_archive: archive }));
+  }
+
+  async releaseReservation(id: string) {
+    return this.rpc("treasury_release_reservation", { p_id: id });
+  }
+
+  async expireApprovals(batchSize = 200) {
+    return z.number().int().nonnegative().parse(await this.rpc("treasury_expire_pending", { p_batch_size: batchSize }));
   }
 
   async reserveExposure(input: {
     wallet: string; intentId: string; sessionId: string; idempotencyKey: string;
     amountUsd: number; dailyLimitUsd: number; sessionLimitUsd?: number;
   }): Promise<PgReservation> {
+    if (!Number.isFinite(input.amountUsd) || input.amountUsd <= 0 || Number(input.amountUsd.toFixed(6)) !== input.amountUsd ||
+        !Number.isFinite(input.dailyLimitUsd) || input.dailyLimitUsd <= 0 ||
+        (input.sessionLimitUsd != null && (!Number.isFinite(input.sessionLimitUsd) || input.sessionLimitUsd <= 0))) {
+      throw new Error("Invalid reservation limits or USD precision");
+    }
     const rows = await this.request<PgReservation[]>("rpc/treasury_reserve_exposure", {
       method: "POST",
       body: JSON.stringify({
@@ -56,7 +142,10 @@ export class TreasuryPgAdapter {
       }),
     });
     const row = Array.isArray(rows) ? rows[0] : rows as unknown as PgReservation;
-    if (!row?.id) throw new Error("Treasury reservation RPC returned no reservation");
+    if (!row?.id || row.session_id !== input.sessionId || row.intent_id !== input.intentId
+        || row.wallet !== input.wallet || row.amount_usd !== input.amountUsd) {
+      throw new TreasuryConflict("Reservation does not match request");
+    }
     return row;
   }
 
@@ -67,7 +156,9 @@ export class TreasuryPgAdapter {
     if (!Number.isInteger(ttl) || ttl < 30 || ttl > 1800 || !Number.isFinite(input.amountUsd) || input.amountUsd <= 0) {
       throw new Error("Invalid approval TTL or amount");
     }
-    const expiresAt = new Date(Date.now() + ttl * 1000).toISOString();
+    const expiry = Date.parse(input.intent.expiresAt);
+    if (!Number.isFinite(expiry) || expiry <= Date.now()) throw new Error("Intent expired");
+    const expiresAt = new Date(Math.min(expiry, Date.now() + ttl * 1000)).toISOString();
     if (!/^[a-f0-9]{64}$/i.test(input.intent.transactionMessageDigest)
       || !input.intent.intentId.trim() || !input.intent.policyId.trim() || !input.intent.wallet.trim()) {
       throw new Error("Invalid transaction binding or incomplete intent");
@@ -116,6 +207,11 @@ export class TreasuryPgAdapter {
   async consumeApproval(input: {
     approvalId: string; currentIntent: BoundExecutionIntent; verifiedOperatorId: string;
   }): Promise<PgApproval> {
+    const expiry = Date.parse(input.currentIntent.expiresAt);
+    if (!Number.isFinite(expiry) || expiry <= Date.now() || !input.verifiedOperatorId.trim() ||
+        !/^[a-f0-9]{64}$/i.test(input.currentIntent.transactionMessageDigest)) {
+      throw new Error("Expired or incomplete authorization");
+    }
     const rows = await this.request<PgApproval[]>("rpc/treasury_consume_approval", {
       method: "POST",
       body: JSON.stringify({
@@ -125,7 +221,7 @@ export class TreasuryPgAdapter {
       }),
     });
     const row = Array.isArray(rows) ? rows[0] : rows as unknown as PgApproval;
-    if (!row?.id) throw new Error("Treasury consume RPC returned no approval");
+    if (row?.id !== input.approvalId || row.status !== "consumed") throw new Error("Invalid consumption result");
     return row;
   }
 

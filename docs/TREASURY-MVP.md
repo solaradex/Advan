@@ -1,94 +1,52 @@
-# Advan Treasury MVP — Stage 2
+# Treasury storage and cutover
 
-## Authenticated policy and approval control plane
+The HTTP service uses Supabase Auth and PostgreSQL through PostgREST. It has no file fallback. General swap construction and MCP tools are unchanged. A successful policy evaluation or manual review cannot authorize a trade. The exposure and quote-bound approval functions remain separate, server-only operations.
 
-Stage 2 adds a bearer-token-protected policy registry, durable local policy/approval records, an approval queue, one-time approval decisions, and audit events. Existing Jupiter quote, unsigned swap, MCP, and x402 routes remain unchanged.
+## Server configuration
 
-### Configure
-- `TREASURY_API_TOKEN`: required secret for every Treasury endpoint. If absent, Treasury routes return HTTP 503 and are disabled. Use a long random secret; never commit it.
-- `TREASURY_STORE_PATH`: optional JSON store path; defaults to `./data/treasury.json`. Audit events go to `<path>.audit.jsonl`. Keep both files on a persistent, private volume and back them up securely.
+Apply the migrations in order to a fresh project. For an existing database compare migration contents with the project's history before applying changes. Some earlier versions on Advan were recorded under Supabase-generated timestamps. The storage migration is `20261224081327_treasury_postgres_store.sql`.
 
-This file-backed implementation is for a single process / single replica. Atomic file replacement prevents partial JSON writes, but it does **not** provide cross-process transactions, distributed locking, or concurrency-safe exposure reservations. Do not deploy multiple replicas or treat this store as the final production treasury ledger.
+Supply these values through the server's secret manager.
 
-### Endpoints
-All routes require `Authorization: Bearer <TREASURY_API_TOKEN>`.
+| Setting | Purpose |
+| --- | --- |
+| SUPABASE_URL | HTTPS project origin |
+| SUPABASE_ANON_KEY | Publishable or anon key for verifying user sessions |
+| SUPABASE_SECRET_KEY | Server-only Supabase secret key for the database. A legacy service JWT can instead be provided as SUPABASE_SERVICE_ROLE_KEY. |
 
-- `PUT /v1/treasury/policies/:id` — create/update a trusted policy. Policy `id` must match the URL.
-- `GET /v1/treasury/policies/:id` — read a stored policy.
-- `POST /v1/treasury/evaluate` — body: `{"policyId":"treasury-v1","intent":{...}}`. The server loads the stored policy; caller-supplied policies are not accepted.
-- `GET /v1/treasury/approvals` — list approval requests.
-- `POST /v1/treasury/approvals/:id/decision` — body: `{"status":"approved","decidedBy":"operator-id","reason":"optional"}` (or `rejected`). Only pending approvals can be decided once.
+Keep the database key private. Do not put it in a client, an operator session, logs or a repository. Operators send their own Supabase access token as a bearer token. The server checks the current user via Auth and reads only trusted `app_metadata.treasury_role`. Only the service role can call the database functions. Row-level security is enabled and ordinary clients have no table grants.
 
-Evaluation records and approval events are appended to the audit JSONL file. Approval decisions are authenticated by the shared API token, but `decidedBy` is currently an asserted label, not a verified identity. Use a proper identity provider and role-based authorization before production use.
+## HTTP contract
 
-### Decision semantics
-- `deny`: at least one mandatory policy check failed.
-- `approval_required`: policy checks passed, but the configured trade approval threshold was crossed. An approval record is created and the response is HTTP 202.
-- `allow`: all evaluated checks passed and no approval threshold was crossed.
+| Method and path | Minimum role | Behavior |
+| --- | --- | --- |
+| PUT /v1/treasury/policies/:id | treasury_admin | Save a policy whose ID matches the URL. Identical retries preserve its version. |
+| GET /v1/treasury/policies/:id | treasury_admin | Read the stored policy. |
+| POST /v1/treasury/evaluate | treasury_admin | Submit `{"policyId":"ops","intent":{...}}`. Use a stable `intent.id` to retry safely. |
+| GET /v1/treasury/approvals | treasury_approver | Read reviews newest first. Default limit is 100, maximum 500. Use offset for additional pages. |
+| POST /v1/treasury/approvals/:id/decision | treasury_approver | Submit `{"status":"approved","reason":"reviewed"}` or reject with `rejected`. Identity comes from the verified session. |
 
-An approval is a governance record only. It does not execute or authorize an arbitrary transaction. Existing `build_swap_tx` remains unsigned and is not wired to approval state.
+Administrators can also review. The evaluator returns allow, deny, or approval_required. A pending review returns 202. Store a unique intent ID per policy for retry protection. Without one, each call generates a new ID. Reusing an ID with a different payload, actor or policy version returns 409. A policy change also prevents approving a stale request. Reject the old request and submit a new ID. Inputs are defined in `src/treasury/governance.ts`.
 
-### Production gates
-1. Move policy, approval, audit, and exposure data to a transactional database (e.g. Postgres) with atomic exposure reservations.
-2. Authenticate real operators and assign roles; do not trust `decidedBy` text.
-3. Persist the exact immutable intent/quote digest against each approval and reject modified or expired intents.
-4. Derive price impact, route and token risk from server-verified Jupiter/RPC data; do not trust agent-supplied risk values.
-5. Add idempotency keys, rate limiting, audit retention/rotation, tamper-evident audit storage, and multi-replica concurrency tests.
-6. Integrate execution only after the above controls are verified. This stage still does not sign or broadcast transactions.
+A missing or invalid session returns 401 and insufficient permissions return 403. A missing policy returns 404. A duplicate decision returns 409. On storage failures the service returns 503 without writing files. After a timeout, read the current state before attempting another write.
 
+## Existing files
 
-## Stage 3 — execution authorization primitives (in progress)
+1. Before replacing a machine, pause treasury writes and securely export any existing store, audit and ledger files. Check the previous TREASURY_STORE_PATH or the old default `./data/treasury.json` relative to the old process. The audit file used the suffix `.audit.jsonl`. Keep original backups outside the repository. A Fly volume mounted at /data is separate from /app/data.
+2. Run `npm ci` and `npm run build` on the trusted host with the server environment loaded. Run the import without the final flag first and compare its counts to the originals.
 
-The feature branch now includes `src/treasury/executionGuard.ts`, a pure authorization primitive that binds an intent to its policy ID, wallet, mints, amount, quote response, transaction-message digest, and expiry. It canonicalizes JSON before computing a SHA-256 intent digest, derives a transaction-message digest by decoding the Solana transaction, and checks approval status, matching verified approver identity, expiry, and exact digest equality before authorization.
+```bash
+node scripts/import-treasury.mjs /backup/treasury.json /backup/treasury.json.audit.jsonl /backup/ledger.json
+node scripts/import-treasury.mjs /backup/treasury.json /backup/treasury.json.audit.jsonl /backup/ledger.json --apply
+```
 
-Tests in `test/treasury-execution-guard.test.ts` cover pending approvals, changed quote data, approver mismatch, expiry, malformed transaction input, and non-JSON values.
+3. Omit optional trailing files that do not exist. Use a dash for a missing audit file when supplying a ledger. The importer refuses unreconciled reservations. Review any active or committed reservations before cutover. Historical approvals and audit entries are preserved as an archive. Submit new requests for any outstanding reviews. Existing conflicting policies abort the entire import. Repeating an identical archive is safe.
+4. Deploy and check `GET /health` for `checks.treasuryDatabase` equal to `connected`. This is a cached zero-row database read. The separate `/healthz` probe only checks process liveness. Check anonymous rejection and a valid operator session. Keep writes paused if rolling back to a build that uses files, and reconcile database changes before accepting new writes.
 
-`build_swap_tx` now returns `treasuryBinding.transactionMessageDigest`, a SHA-256 digest of the decoded Solana message for binding a later approval to the exact message the wallet will sign. This is only a binding aid: the endpoint does not consult Treasury approval state, sign, or broadcast. Do not treat the digest as proof of authorization until the following work is complete:
+## Verification
 
-1. Store bound approvals and intent records transactionally, including one-time state transitions.
-2. Authenticate approvers through a real identity provider and enforce roles server-side.
-3. Decode the actual unsigned transaction and verify the fee payer, required signers, swap instructions, input/output mints, amounts, destination, and allowed programs against the approved intent. The digest must be calculated from the exact transaction message the wallet will sign.
-4. Re-fetch/validate quote expiry and trusted risk data immediately before returning an authorized transaction.
-5. Atomically reserve daily/session exposure before authorization, release on failed/expired intents, and reconcile completed swaps from confirmed chain data.
-6. Add idempotency, replay prevention, audit integrity controls, and tests against concurrent requests and transaction tampering.
+Run `npm run lint`, `npm run typecheck`, `npm test`, `npm run build` and `node scripts/check-pack-bin.mjs`. CI provisions PostgreSQL 17. For the database suite locally, set TREASURY_TEST_DATABASE_URL to the /postgres database on a disposable loopback PostgreSQL cluster. The suite creates missing test roles and a unique test database, runs all migrations and drops that database afterwards. It bridges mocked Auth and PostgREST requests to real PostgreSQL functions. Without this setting, the ten database tests are skipped.
 
-Until these controls are implemented and tested, Stage 3 remains development-only and must not be marketed as production-safe autonomous execution.
+## Remaining execution work
 
-
-## Stage 3 ledger — persistent approvals and exposure reservations
-
-Added `src/treasury/ledger.ts` and `test/treasury-ledger.test.ts`.
-
-The ledger persists reservations and quote-bound approval records in one JSON document. Each write is performed while holding an exclusive directory lock, followed by an atomic rename. This serializes cooperating processes sharing a local filesystem and prevents two concurrent reservations from independently passing the same exposure check. Reservation calls require an idempotency key; retries return the original reservation only when the intent and amount match. Reusing a key for another intent fails closed.
-
-Daily and optional session exposure checks include all active `reserved` and `committed` reservations. Rejected or expired approvals release their still-reserved exposure. `authorizeOnce` verifies the persisted approved intent, expiry, digest, operator identity, and reservation state, then changes the reservation from `reserved` to `committed` atomically with the ledger write. A second authorization attempt fails because the reservation is no longer reservable.
-
-### Important limits
-
-- This is a single-host/local-filesystem coordination primitive, **not a production distributed database**. It is not appropriate for NFS, multi-host deployments, or horizontally scaled services. A Postgres transaction with row locks/serializable isolation and unique idempotency constraints is still required for production.
-- A committed reservation means the authorization slot has been consumed; it does not prove a swap landed on-chain. A separate reconciler must release failed transactions when safe and reconcile confirmed swaps before exposure accounting can be considered authoritative.
-- The operator object passed to the ledger must be created by trusted authentication middleware. The ledger does not authenticate users itself.
-- The ledger is not yet connected to HTTP endpoints or `build_swap_tx`; it does not sign or broadcast. Do not treat the current public swap endpoint as governed by this ledger.
-- File locks have no automatic stale-lock recovery after an abrupt process kill. If the lock remains, operations fail with a retry-safe busy error rather than ignoring the lock.
-
-
-## PostgreSQL migration (Stage 3, integration pending)
-
-Migration `supabase/migrations/20261026170000_treasury_execution_governance.sql` defines PostgreSQL tables for exposure reservations and transaction-bound approvals, indexes, RLS/service-role restrictions, and two security-definer RPCs:
-
-- `treasury_reserve_exposure`: serializes reservations by wallet using a transaction-scoped advisory lock, enforces daily and session caps, and uses a unique wallet/idempotency key to make retries safe.
-- `treasury_consume_approval`: locks the approval and reservation rows, verifies approval state, expiry, the verified operator ID supplied by trusted server middleware, and the current intent and transaction-message digests, then consumes the approval and commits the reservation in the same database transaction.
-
-The migrations are committed as source only; they have **not** been applied to a Supabase project or production database. A server-only PostgREST adapter now exists in `src/treasury/postgres.ts` for reservations, approval persistence, decisions, listing, and atomic consumption. A third migration adds `treasury_create_bound_approval`, which locks and validates the reservation and inserts the bound approval in one database transaction; the adapter now calls this RPC instead of performing a direct approval-table insert. This prevents approval creation from racing with reservation release/consumption. The adapter is not yet wired into HTTP approval routes or guarded Jupiter transaction flow. Do not treat these SQL primitives as active runtime controls until a trusted service uses them correctly.
-
-The expired-approval branch deliberately fails closed without trying to update rows before raising an exception, because PostgreSQL rolls back updates in a transaction that raises. Expiry cleanup/release must be performed by a separate sweeper transaction.
-
-### Deployment and integration gates
-
-1. Review/apply migration to a development database first.
-2. Use a server-only Supabase service-role credential; never ship it to browser/client code. Keep RLS enabled and direct table/RPC access revoked from `anon` and `authenticated`.
-3. Implement a server-only database adapter that calls these RPCs and inserts approvals with an exact digest plus the actual decoded transaction message digest.
-4. Authenticate approvers through a real identity provider and derive operator IDs/roles from verified claims, not request JSON.
-5. Decode and inspect the actual Jupiter unsigned transaction: fee payer, required signers, program IDs, swap instructions, mints, amounts, destination and slippage must match the persisted intent before approval and again before handoff.
-6. Add a sweeper for expired pending approvals and reserved exposure, and a chain reconciler for committed reservations. Keep signing/broadcast disabled.
-7. Run typecheck, lint, unit tests, integration tests against disposable Postgres, and transaction-tampering/concurrency tests before enabling the guarded unsigned-transaction endpoint.
+The evaluator still accepts caller-supplied risk and exposure estimates. Never use those as evidence for an executable approval. Require server-derived inputs, decoded instruction validation and a transaction-bound one-time release for both HTTP and MCP. Production execution also needs scheduled expiration, reconciliation and monitoring. The SQL expiration function handles pending and approved unused transaction bindings. No scheduler is installed by this migration.
