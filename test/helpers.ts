@@ -25,6 +25,8 @@ export function testConfig(extra: NodeJS.ProcessEnv = {}): AppConfig {
 export function orderResponse(overrides: Partial<OrderResponse> = {}): OrderResponse {
   return {
     transaction: null,
+    swapMode: "ExactIn",
+    taker: overrides.transaction ? REFERRAL : null,
     requestId: "req-1",
     inAmount: "100000000",
     outAmount: "10000000",

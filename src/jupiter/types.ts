@@ -17,6 +17,8 @@ export interface RouteHop {
 
 export interface OrderResponse {
   transaction: string | null;
+  swapMode?: string;
+  taker?: string | null;
   requestId?: string;
   inAmount: string;
   outAmount: string;

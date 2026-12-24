@@ -49,6 +49,17 @@ Run `npm run lint`, `npm run typecheck`, `npm test`, `npm run build` and `node s
 
 ## Remaining execution work
 
+HTTP and MCP check every Jupiter order, including the second order after a referral retry.
+Both quotes and swaps require ExactIn, matching mints and input quantity, positive output
+and a positive minimum consistent with the returned slippage. Minimum output is rounded
+down to whole base units. Returned slippage must fit the server cap and any lower request
+cap. Swap orders must also identify the requested taker. Missing or inconsistent fields
+can cause a route to be refused even if Jupiter provides transaction bytes.
+
+These checks cover response metadata. A matching response cannot prove that the encoded
+instructions spend the quoted amount or deliver the output to the intended recipient.
+The public builder still returns unsigned transactions without a treasury reservation.
+
 The evaluator still accepts caller-supplied risk and exposure estimates. Never use those as evidence for an executable approval. Require server-derived inputs, decoded instruction validation and a transaction-bound one-time release for both HTTP and MCP. Production execution also needs scheduled expiration, reconciliation and monitoring. The SQL expiration function handles pending and approved unused transaction bindings. No scheduler is installed by this migration.
 
 ## Stored spending limits for the server reservation API
