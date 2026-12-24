@@ -5,6 +5,7 @@ import type { BoundExecutionIntent } from "./executionGuard.js";
 import { executionDigest } from "./executionGuard.js";
 
 export interface PgReservation {
+  policy_id: string; policy_version: number;
   id: string; wallet: string; intent_id: string; session_id: string; idempotency_key: string;
   amount_usd: number; status: "reserved" | "committed" | "released"; utc_day: string;
 }
@@ -54,6 +55,9 @@ export class TreasuryPgAdapter {
     });
     if (!response.ok) {
       const error = await response.json().catch(() => null) as { code?: string } | null;
+      if (path === "rpc/treasury_reserve_policy_exposure" && error?.code === "23514") {
+        throw new TreasuryConflict("Treasury policy limit exceeded");
+      }
       if (["23505", "40001", "55000"].includes(error?.code ?? "")) {
         throw new TreasuryConflict("Treasury state conflict");
       }
@@ -124,29 +128,27 @@ export class TreasuryPgAdapter {
     return z.number().int().nonnegative().parse(await this.rpc("treasury_expire_pending", { p_batch_size: batchSize }));
   }
 
+  /** Trusted server inputs only. Database policy supplies every spending limit. */
   async reserveExposure(input: {
-    wallet: string; intentId: string; sessionId: string; idempotencyKey: string;
-    amountUsd: number; dailyLimitUsd: number; sessionLimitUsd?: number;
+    policyId: string; policyVersion: number; wallet: string; intentId: string;
+    sessionId: string; idempotencyKey: string; amountUsd: number;
   }): Promise<PgReservation> {
-    if (!Number.isFinite(input.amountUsd) || input.amountUsd <= 0 || Number(input.amountUsd.toFixed(6)) !== input.amountUsd ||
-        !Number.isFinite(input.dailyLimitUsd) || input.dailyLimitUsd <= 0 ||
-        (input.sessionLimitUsd != null && (!Number.isFinite(input.sessionLimitUsd) || input.sessionLimitUsd <= 0))) {
-      throw new Error("Invalid reservation limits or USD precision");
+    if (!Number.isFinite(input.amountUsd) || input.amountUsd <= 0 ||
+        Number(input.amountUsd.toFixed(6)) !== input.amountUsd ||
+        !Number.isSafeInteger(input.policyVersion) || input.policyVersion < 1) {
+      throw new Error("Invalid policy version or USD precision");
     }
-    const rows = await this.request<PgReservation[]>("rpc/treasury_reserve_exposure", {
-      method: "POST",
-      body: JSON.stringify({
-        p_wallet: input.wallet, p_intent_id: input.intentId, p_session_id: input.sessionId,
-        p_idempotency_key: input.idempotencyKey, p_amount_usd: input.amountUsd,
-        p_daily_limit_usd: input.dailyLimitUsd, p_session_limit_usd: input.sessionLimitUsd ?? null,
-      }),
+    const value = await this.rpc("treasury_reserve_policy_exposure", {
+      p_policy_id: input.policyId, p_policy_version: input.policyVersion, p_wallet: input.wallet,
+      p_intent_id: input.intentId, p_session_id: input.sessionId,
+      p_idempotency_key: input.idempotencyKey, p_amount_usd: input.amountUsd,
     });
-    const row = Array.isArray(rows) ? rows[0] : rows as unknown as PgReservation;
-    if (!row?.id || row.session_id !== input.sessionId || row.intent_id !== input.intentId
-        || row.wallet !== input.wallet || row.amount_usd !== input.amountUsd) {
-      throw new TreasuryConflict("Reservation does not match request");
-    }
-    return row;
+    return z.object({
+      id: z.string().uuid(), policy_id: z.literal(input.policyId), policy_version: z.literal(input.policyVersion),
+      wallet: z.literal(input.wallet), intent_id: z.literal(input.intentId), session_id: z.literal(input.sessionId),
+      idempotency_key: z.literal(input.idempotencyKey), amount_usd: z.literal(input.amountUsd),
+      status: z.literal("reserved"), utc_day: z.string().date(),
+    }).parse(value);
   }
 
   async createApproval(input: {

@@ -45,8 +45,18 @@ node scripts/import-treasury.mjs /backup/treasury.json /backup/treasury.json.aud
 
 ## Verification
 
-Run `npm run lint`, `npm run typecheck`, `npm test`, `npm run build` and `node scripts/check-pack-bin.mjs`. CI provisions PostgreSQL 17. For the database suite locally, set TREASURY_TEST_DATABASE_URL to the /postgres database on a disposable loopback PostgreSQL cluster. The suite creates missing test roles and a unique test database, runs all migrations and drops that database afterwards. It bridges mocked Auth and PostgREST requests to real PostgreSQL functions. Without this setting, the ten database tests are skipped.
+Run `npm run lint`, `npm run typecheck`, `npm test`, `npm run build` and `node scripts/check-pack-bin.mjs`. CI provisions PostgreSQL 17. For the database suite locally, set TREASURY_TEST_DATABASE_URL to the /postgres database on a disposable loopback PostgreSQL cluster. The suite creates missing test roles and a unique test database, runs all migrations and drops that database afterwards. It bridges mocked Auth and PostgREST requests to real PostgreSQL functions. Without this setting, the database tests are skipped.
 
 ## Remaining execution work
 
 The evaluator still accepts caller-supplied risk and exposure estimates. Never use those as evidence for an executable approval. Require server-derived inputs, decoded instruction validation and a transaction-bound one-time release for both HTTP and MCP. Production execution also needs scheduled expiration, reconciliation and monitoring. The SQL expiration function handles pending and approved unused transaction bindings. No scheduler is installed by this migration.
+
+## Stored spending limits for the server reservation API
+
+The migration `20261224221813_treasury_policy_reservation.sql` changes the internal reservation contract. Check for consumers of the legacy RPC and outstanding reservations before rollout. The migration revokes direct reservation and bound approval writes from the service role and revokes its access to the caller-limit RPC. Existing rows still count toward totals. Unversioned reservations cannot be approved or consumed after cutover. Reconcile them first.
+
+Use `TreasuryPgAdapter.reserveExposure` only from a trusted server with a validated wallet, session, policy ID and version, stable intent ID and retry key, and independently priced USD amount (positive with up to six fractional digits). Under READ COMMITTED the database serializes reservations per wallet and reads the stored policy under a row lock. Reserved and committed amounts count across policies on that wallet in the current UTC day. The optional session cap is scoped to that wallet, session and UTC day. Each request checks the selected policy's caps. The server must determine which policy applies. A client must never select a more permissive policy.
+
+Retry the same request with the same key while reserved. A changed policy version or UTC day blocks reuse and invalidates pending or approved bindings. Rejection and expiry can still release them. If binding fails, reconcile any ambiguous result and release unbound reservations. Reservation and binding currently use separate transactions.
+
+This migration leaves the simulation API and swap tools unchanged. It neither validates the origin of the amount and session nor enables execution. Before deployment test against a disposable database with the same private schema availability, grants and role ownership as the target. Do not skip the PostgreSQL suite.

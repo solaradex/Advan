@@ -166,20 +166,124 @@ describe.skipIf(!url)("PostgreSQL treasury ledger", () => {
     expect((await pool.query("select has_table_privilege('service_role','treasury_audit_events','update,delete,truncate') as writable")).rows[0].writable).toBe(false);
   });
 
-  it("serializes concurrent reservations and enforces daily and session limits", async () => {
-    const base = {wallet:"race",sessionId:"s",amountUsd:60,dailyLimitUsd:100,sessionLimitUsd:70};
-    const results = await Promise.allSettled(["a","b"].map(id => adapter.reserveExposure({...base,intentId:id,idempotencyKey:id})));
+  async function budget(wallet:string, daily=100, session=70, maxTrade=100) {
+    const settings = {...policy, id:"budget-"+wallet, wallet, dailyExposureUsd:daily,
+      sessionExposureUsd:session, maxTradeUsd:maxTrade};
+    const {version} = await adapter.putPolicy(settings,"admin");
+    return {wallet, policyId:settings.id, policyVersion:version, sessionId:"s"};
+  }
+
+  it("charges reserved amounts across sessions, allows equality and releases capacity", async () => {
+    const limits = await budget("caps",250,150,100);
+    const reserve = (id:string, amountUsd:number, sessionId="s") =>
+      adapter.reserveExposure({...limits, sessionId, intentId:id, idempotencyKey:id, amountUsd});
+    const first = await reserve("first",100);
+    await reserve("second",50);
+    await expect(reserve("session-over",0.000001)).rejects.toThrow(/limit/);
+    await reserve("third",100,"other");
+    await expect(reserve("day-over",0.000001,"other")).rejects.toThrow(/limit/);
+    await adapter.releaseReservation(first.id);
+    await reserve("replacement",100);
+    await expect(reserve("first",100)).rejects.toThrow(/conflict/);
+  });
+
+  it("requires the stored wallet, current version and positive exact amounts", async () => {
+    const b = await budget("strict",250,150,100);
+    const request = {...b, intentId:"strict", idempotencyKey:"strict", amountUsd:101};
+    const extra = {...request, dailyLimitUsd:9999, sessionLimitUsd:9999};
+    await expect(adapter.reserveExposure(extra)).rejects.toThrow(/limit/);
+    await expect(adapter.reserveExposure({...request, amountUsd:0.0000001})).rejects.toThrow();
+    await expect(adapter.reserveExposure({...request, wallet:"other",amountUsd:1})).rejects.toThrow(/conflict/);
+    await expect(adapter.reserveExposure({...request, policyId:"missing",amountUsd:1})).rejects.toThrow(/conflict/);
+    const newer = await budget("strict",250,0,100);
+    await expect(adapter.reserveExposure({...request, amountUsd:1})).rejects.toThrow(/conflict/);
+    await expect(adapter.reserveExposure({...request, ...newer, amountUsd:1})).rejects.toThrow(/limit/);
+    expect((await pool.query("select id from treasury_exposure_reservations where wallet='strict'")).rowCount).toBe(0);
+  });
+
+  it("serializes concurrent reservations against stored caps, even with extra limit fields", async () => {
+    const b = await budget("race");
+    const reserve = (id:string, amountUsd:number,sessionId="s") => {
+      const request = {...b,sessionId,amountUsd,intentId:id,idempotencyKey:id,dailyLimitUsd:9999,sessionLimitUsd:9999};
+      return adapter.reserveExposure(request);
+    };
+    const results = await Promise.allSettled([reserve("a",60),reserve("b",60)]);
     expect(results.filter(r => r.status==="fulfilled")).toHaveLength(1);
-    await expect(adapter.reserveExposure({...base,amountUsd:20,intentId:"c",idempotencyKey:"c"})).rejects.toThrow();
+    await expect(reserve("c",20)).rejects.toThrow(/limit/);
+    await expect(reserve("d",41,"other")).rejects.toThrow(/limit/);
+    await reserve("e",40,"other");
+  });
+
+  it("restricts the new RPC and closes the caller-limit and direct table write paths", async () => {
+    for (const role of ["anon","authenticated","service_role"]) {
+      const {rows} = await pool.query(`select
+        has_function_privilege($1,'public.treasury_reserve_policy_exposure(text,integer,text,text,text,text,numeric)','execute') as rpc,
+        has_function_privilege($1,'public.treasury_reserve_exposure(text,text,text,text,numeric,numeric,numeric)','execute') as legacy,
+        has_table_privilege($1,'public.treasury_exposure_reservations','insert,update,delete,truncate') as writable`,[role]);
+      expect(rows[0]).toEqual({rpc: role==="service_role",legacy:false,writable:false});
+    }
+  });
+
+  it("returns one reservation on concurrent retries and prevents rekeying an active intent", async () => {
+    const b = await budget("retry");
+    const args = {...b, amountUsd:20, intentId:"order", idempotencyKey:"original"};
+    const [a,bis] = await Promise.all([adapter.reserveExposure(args),adapter.reserveExposure(args)]);
+    expect(a.id).toBe(bis.id);
+    await expect(adapter.reserveExposure({...args,amountUsd:21})).rejects.toThrow(/conflict/);
+    await expect(adapter.reserveExposure({...args,idempotencyKey:"other"})).rejects.toThrow(/conflict/);
+    const updated = await budget("retry",110);
+    await expect(adapter.reserveExposure({...args,...updated})).rejects.toThrow(/conflict/);
+    expect((await pool.query("select id from treasury_exposure_reservations where wallet='retry'")).rowCount).toBe(1);
+  });
+
+  it("shares daily capacity between policies on one wallet when session caps are absent", async () => {
+    const first = {...policy, id:"shared1",wallet:"shared",dailyExposureUsd:100};
+    const input = {wallet:first.wallet,policyVersion:1,amountUsd:60,sessionId:"s",intentId:"one",idempotencyKey:"k1"};
+    await adapter.putPolicy(first,"admin");
+    await adapter.putPolicy({...first,id:"shared2"},"admin");
+    await adapter.reserveExposure({...input,policyId:"shared1"});
+    await expect(adapter.reserveExposure({...input,policyId:"shared2",intentId:"two",idempotencyKey:"k2"}))
+      .rejects.toThrow(/limit/);
+  });
+
+  it("rejects a wrong policy binding and rolls back consumption after a policy update", async () => {
+    const b = await budget("versioned");
+    const r = await adapter.reserveExposure({...b,amountUsd:20,intentId:"ord",idempotencyKey:"k"});
+    const intent = {intentId:r.intent_id,wallet:r.wallet,policyId:b.policyId,inputMint:"USDC",outputMint:"SOL",
+      amount:"1",quoteResponse:{},transactionMessageDigest:"d".repeat(64),expiresAt:new Date(Date.now()+60000).toISOString()};
+    const args = {intent,reservationId:r.id,amountUsd:20};
+    await expect(adapter.createApproval({...args,intent:{...intent,policyId:"other"}})).rejects.toThrow(/conflict/);
+    const approval = await adapter.createApproval(args);
+    await adapter.decideApproval({id:approval.id,status:"approved",verifiedOperatorId:"approver"});
+    await budget("versioned",90);
+    await expect(adapter.consumeApproval({approvalId:approval.id,currentIntent:intent,verifiedOperatorId:"approver"}))
+      .rejects.toThrow(/conflict/);
+    expect((await pool.query("select status from treasury_exposure_reservations where id=$1",[r.id])).rows[0].status).toBe("reserved");
+    expect((await pool.query("select status from treasury_bound_approvals where id=$1",[approval.id])).rows[0].status).toBe("approved");
+  });
+
+  it("blocks prior-day approval and retries while keeping rejection available", async () => {
+    const b = await budget("rollover");
+    const request = {...b,amountUsd:70,intentId:"yesterday",idempotencyKey:"old"};
+    const r = await adapter.reserveExposure(request);
+    const approval = await adapter.createApproval({intent:{intentId:r.intent_id,wallet:r.wallet,policyId:b.policyId,
+      inputMint:"USDC",outputMint:"SOL",amount:"1",quoteResponse:{},transactionMessageDigest:"e".repeat(64),
+      expiresAt:new Date(Date.now()+60000).toISOString()},reservationId:r.id,amountUsd:70});
+    await pool.query("update treasury_exposure_reservations set utc_day=utc_day-1 where id=$1",[r.id]);
+    await expect(adapter.reserveExposure(request)).rejects.toThrow(/conflict/);
+    const decision = {id:approval.id,verifiedOperatorId:"approver"};
+    await expect(adapter.decideApproval({...decision,status:"approved"})).rejects.toThrow(/conflict/);
+    await adapter.reserveExposure({...request,intentId:"today",idempotencyKey:"new"});
+    expect((await adapter.decideApproval({...decision,status:"rejected"})).status).toBe("rejected");
   });
 
   it("prevents replay, changed intent, duplicate keys and forged approvals", async () => {
-    const base = {wallet:"bound",intentId:"i",sessionId:"s",amountUsd:40,dailyLimitUsd:100,idempotencyKey:"same"};
+    const base = {...await budget("bound"),intentId:"i",amountUsd:40,idempotencyKey:"same"};
     const r = await adapter.reserveExposure(base);
     expect((await adapter.reserveExposure(base)).id).toBe(r.id);
     await expect(adapter.reserveExposure({...base,sessionId:"different"})).rejects.toThrow();
     await expect(adapter.reserveExposure({...base,intentId:"different"})).rejects.toThrow();
-    const currentIntent = {intentId:"i",wallet:"bound",policyId:"p",inputMint:"USDC",outputMint:"SOL",
+    const currentIntent = {intentId:"i",wallet:"bound",policyId:base.policyId,inputMint:"USDC",outputMint:"SOL",
       amount:"100",quoteResponse:{price:10},transactionMessageDigest:"a".repeat(64),expiresAt:new Date(Date.now()+60000).toISOString()};
     const approval = await adapter.createApproval({intent:currentIntent,reservationId:r.id,amountUsd:40});
     await expect(adapter.createApproval({intent:currentIntent,reservationId:r.id,amountUsd:40})).rejects.toThrow(/conflict/);
@@ -192,11 +296,13 @@ describe.skipIf(!url)("PostgreSQL treasury ledger", () => {
     const attempts = await Promise.allSettled([adapter.consumeApproval(consume),adapter.consumeApproval(consume)]);
     expect(attempts.filter(r=>r.status==="fulfilled")).toHaveLength(1);
     expect((await pool.query("select status from treasury_exposure_reservations where id=$1",[r.id])).rows[0].status).toBe("committed");
+    await expect(adapter.reserveExposure({...base,intentId:"next",idempotencyKey:"next",amountUsd:31})).rejects.toThrow(/limit/);
+    await expect(adapter.reserveExposure({...base,sessionId:"another",intentId:"next",idempotencyKey:"next",amountUsd:61})).rejects.toThrow(/limit/);
   });
 
   it("releases reserved exposure on rejection", async () => {
-    const r = await adapter.reserveExposure({wallet:"reject",intentId:"i2",sessionId:"s",amountUsd:40,dailyLimitUsd:100,idempotencyKey:"k"});
-    const approval = await adapter.createApproval({intent:{intentId:"i2",wallet:"reject",policyId:"p",inputMint:"A",
+    const r = await adapter.reserveExposure({...await budget("reject"),intentId:"i2",amountUsd:40,idempotencyKey:"k"});
+    const approval = await adapter.createApproval({intent:{intentId:"i2",wallet:"reject",policyId:"budget-reject",inputMint:"A",
       outputMint:"B",amount:"1",quoteResponse:{},transactionMessageDigest:"b".repeat(64),expiresAt:new Date(Date.now()+60000).toISOString()},
       reservationId:r.id,amountUsd:40});
     await adapter.decideApproval({id:approval.id,status:"rejected",verifiedOperatorId:"operator"});
@@ -204,12 +310,12 @@ describe.skipIf(!url)("PostgreSQL treasury ledger", () => {
   });
 
   it("releases abandoned reservations and expired approved bindings exactly once", async () => {
-    const input = {wallet:"release",intentId:"t",sessionId:"s",amountUsd:40,dailyLimitUsd:50,idempotencyKey:"first"};
+    const input = {...await budget("release",50),intentId:"t",amountUsd:40,idempotencyKey:"first"};
     const orphan = await adapter.reserveExposure(input);
     await adapter.releaseReservation(orphan.id);
     await expect(adapter.releaseReservation(orphan.id)).rejects.toThrow();
     const r = await adapter.reserveExposure({...input,idempotencyKey:"second"});
-    const a = await adapter.createApproval({intent:{intentId:"t",wallet:"release",policyId:"p",inputMint:"A",
+    const a = await adapter.createApproval({intent:{intentId:"t",wallet:"release",policyId:input.policyId,inputMint:"A",
       outputMint:"B",amount:"1",quoteResponse:{},transactionMessageDigest:"b".repeat(64),expiresAt:new Date(Date.now()+60000).toISOString()},
       reservationId:r.id,amountUsd:40});
     await adapter.decideApproval({id:a.id,status:"approved",verifiedOperatorId:"operator"});
