@@ -6,7 +6,7 @@ import { USDC_MAINNET_MINT, WSOL_MINT } from "../src/constants.js";
 import { createApp } from "../src/http/app.js";
 import { createJupiterClient } from "../src/jupiter/client.js";
 import { createMcpServer } from "../src/mcp/server.js";
-import { encodeUnsignedTransaction } from "../src/solana/unsignedTx.js";
+import { encodeUnsignedTransaction } from "./transactionFixture.js";
 import { buildSwapTx } from "../src/tools/buildSwap.js";
 import { getQuote } from "../src/tools/getQuote.js";
 import { FakeJupiter, REFERRAL, REFERRAL_TOKEN_ACCOUNT, orderResponse, testConfig, toolContext } from "./helpers.js";
@@ -91,8 +91,12 @@ describe("Jupiter order integrity", () => {
     expect(jupiter.calls).toHaveLength(2);
   });
 
-  it("withholds mismatched orders over HTTP", async () => {
-    const server = createServer(createApp({ ctx: context({ outputMint: REFERRAL }), x402: null }));
+  const empty = encodeUnsignedTransaction({ signers: [REFERRAL], writable: [REFERRAL_TOKEN_ACCOUNT], instructions: [] });
+  it.each([
+    ["mismatched metadata", { outputMint: REFERRAL }, 502, "upstream"],
+    ["missing instructions", { transaction: empty }, 400, "guard"],
+  ] as const)("withholds orders with %s over HTTP", async (_, overrides, status, code) => {
+    const server = createServer(createApp({ ctx: context(overrides), x402: null }));
     await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
     try {
       const address = server.address();
@@ -100,24 +104,27 @@ describe("Jupiter order integrity", () => {
       const r = await fetch("http://127.0.0.1:" + address.port + "/v1/build_swap_tx", {
         method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(swap),
       });
-      expect(r.status).toBe(502);
-      expect(await r.json()).toEqual({ code: "upstream", error: expect.any(String) });
+      expect(r.status).toBe(status);
+      expect(await r.json()).toEqual({ code, error: expect.any(String) });
     } finally {
       await new Promise<void>(resolve => server.close(() => resolve()));
     }
   });
 
-  it("withholds mismatched orders over MCP", async () => {
+  it.each([
+    ["mismatched metadata", { inAmount: "100000001" }, "upstream", transaction],
+    ["missing instructions", { transaction: empty }, "guard", empty],
+  ] as const)("withholds orders with %s over MCP", async (_, overrides, code, withheld) => {
     const [a, b] = InMemoryTransport.createLinkedPair();
     const client = new Client({ name: "test", version: "1" });
-    const server = createMcpServer(context({ inAmount: "100000001" }), null);
+    const server = createMcpServer(context(overrides), null);
     try {
       await server.connect(b);
       await client.connect(a);
       const result = await client.callTool({ name: "build_swap_tx", arguments: swap });
       expect(result.isError).toBe(true);
-      expect(JSON.stringify(result)).toContain("upstream");
-      expect(JSON.stringify(result)).not.toContain(transaction);
+      expect(JSON.stringify(result)).toContain(code);
+      expect(JSON.stringify(result)).not.toContain(withheld);
     } finally {
       await client.close();
       await server.close();

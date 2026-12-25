@@ -6,7 +6,9 @@ import { getBase58Decoder, getBase58Encoder } from "@solana/kit";
 import { ExactSvmScheme } from "@x402/svm/exact/server";
 import { SOLANA_DEVNET_CAIP, USDC_MAINNET_MINT } from "../src/constants.js";
 import { withFreshPayment } from "../src/mcp/server.js";
-import { lookupTableAddresses, referralAccountInTransaction, type InspectedTransaction } from "../src/solana/unsignedTx.js";
+import { inspectUnsignedTransaction, referralAccountInTransaction, resolveSwapAccounts } from "../src/solana/unsignedTx.js";
+import { createSolanaRpc } from "../src/solana/rpc.js";
+import { encodeUnsignedTransaction } from "./transactionFixture.js";
 import { REFERRAL_TOKEN_ACCOUNT } from "./helpers.js";
 
 const PAY_TO = "11111111111111111111111111111111";
@@ -136,25 +138,22 @@ describe("referral account in a transaction", () => {
     const data = Buffer.alloc(56 + 64);
     data.set(base58Encode.encode(REFERRAL_TOKEN_ACCOUNT), 56);
     data.set(base58Encode.encode(other), 88);
-    const inspected: InspectedTransaction = {
-      feePayer: PAY_TO,
-      signers: [PAY_TO],
-      staticAccounts: [PAY_TO],
-      lookups: [{ lookupTableAddress: table, writableIndexes: [0], readonlyIndexes: [] }],
-      allZeroSignatures: true,
-      version: "0",
-    };
-    const rpc = {
-      async getAccountData() {
-        return data;
-      },
-    };
-    expect(await referralAccountInTransaction(inspected, REFERRAL_TOKEN_ACCOUNT, rpc)).toBe("present");
-    const swapped: InspectedTransaction = {
-      ...inspected,
-      lookups: [{ lookupTableAddress: table, writableIndexes: [1], readonlyIndexes: [] }],
-    };
-    expect(await referralAccountInTransaction(swapped, REFERRAL_TOKEN_ACCOUNT, rpc)).toBe("absent");
-    expect(lookupTableAddresses(data)[0]).toBe(REFERRAL_TOKEN_ACCOUNT);
+    data.writeUInt32LE(1);
+    data.writeBigUInt64LE(0xffffffffffffffffn, 4);
+    const rpc = createSolanaRpc("https://rpc.invalid", 1000, async () => Response.json({
+      result: { context: { slot: 42 }, value: [{
+        owner: "AddressLookupTab1e1111111111111111111111111", executable: false,
+        data: [data.toString("base64"), "base64"],
+      }] },
+    }));
+    for (const index of [0, 1]) {
+      const tx = inspectUnsignedTransaction(encodeUnsignedTransaction({
+        signers: [PAY_TO], tables: [{ address: table, writable: [index], readonly: [] }],
+        instructions: [{ program: 1, accounts: [0, 2] }],
+      }));
+      const keys = await resolveSwapAccounts(tx, rpc);
+      expect(keys[2]).toBe(index === 0 ? REFERRAL_TOKEN_ACCOUNT : other);
+      expect(referralAccountInTransaction(tx, REFERRAL_TOKEN_ACCOUNT, keys)).toBe(index === 0 ? "present" : "absent");
+    }
   });
 });

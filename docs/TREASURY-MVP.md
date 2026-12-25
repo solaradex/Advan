@@ -62,6 +62,25 @@ The public builder still returns unsigned transactions without a treasury reserv
 
 The evaluator still accepts caller-supplied risk and exposure estimates. Never use those as evidence for an executable approval. Require server-derived inputs, decoded instruction validation and a transaction-bound one-time release for both HTTP and MCP. Production execution also needs scheduled expiration, reconciliation and monitoring. The SQL expiration function handles pending and approved unused transaction bindings. No scheduler is installed by this migration.
 
+## Unsigned swap message checks
+
+The HTTP and MCP swap builder accepts canonical legacy and v0 packets up to 1,232
+bytes. It checks the header, signature slots, unique keys, instruction indices
+and taker participation. It rejects co-signed RFQ routes for self-broadcast.
+A referral account counts as present only when an instruction references it
+as a writable account. The existing fee warning mode still applies to missing fees.
+
+For v0 lookups the configured Solana RPC must support getMultipleAccounts on
+the swap cluster. Each build with lookups makes one confirmed batch read.
+Missing, deactivating, inconsistent or unresolved tables stop the build even
+in fee warning mode. Only entries active at the snapshot slot are eligible.
+Quotes and transactions without lookups need no extra account reads.
+
+The digest covers the original message bytes. The standalone digest helper
+checks wire structure only and does not fetch tables. Structural checks cannot
+verify program intent, decoded amounts, actual fee transfers, destination ownership
+or treasury authorization. Keep signing and broadcast outside this flow.
+
 ## Stored spending limits for the server reservation API
 
 The migration `20261224221813_treasury_policy_reservation.sql` changes the internal reservation contract. Check for consumers of the legacy RPC and outstanding reservations before rollout. The migration revokes direct reservation and bound approval writes from the service role and revokes its access to the caller-limit RPC. Existing rows still count toward totals. Unversioned reservations cannot be approved or consumed after cutover. Reconcile them first.

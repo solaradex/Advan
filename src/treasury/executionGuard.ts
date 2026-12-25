@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { getTransactionDecoder } from "@solana/kit";
+import { inspectUnsignedTransaction } from "../solana/unsignedTx.js";
 export interface BoundExecutionIntent {
   intentId: string;
   policyId: string;
@@ -42,12 +42,9 @@ function canonical(value: unknown): string {
 
 export function transactionMessageDigest(unsignedTransactionBase64: string): string {
   try {
-    const bytes = Buffer.from(unsignedTransactionBase64, "base64");
-    if (bytes.toString("base64").replace(/=+$/, "") !== unsignedTransactionBase64.replace(/=+$/, "")) {
-      throw new Error("invalid base64");
-    }
-    const decoded = getTransactionDecoder().decode(bytes);
-    return createHash("sha256").update(Buffer.from(decoded.messageBytes as unknown as Uint8Array)).digest("hex");
+    const tx = inspectUnsignedTransaction(unsignedTransactionBase64);
+    if (!tx.allZeroSignatures) throw new Error("already signed");
+    return tx.messageDigest;
   } catch {
     throw new Error("Unable to decode unsigned Solana transaction message");
   }

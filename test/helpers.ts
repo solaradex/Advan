@@ -90,8 +90,8 @@ export function toolContext(config: AppConfig, jupiter: JupiterClient, log = new
     async accountExists() {
       return "unknown";
     },
-    async getAccountData() {
-      return null;
+    async getLookupTables() {
+      throw new Error("Unexpected address lookup");
     },
   };
   return {

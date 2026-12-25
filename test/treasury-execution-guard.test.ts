@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { assertExecutionAuthorized, createBoundApproval, executionDigest, transactionMessageDigest, type BoundExecutionIntent } from "../src/treasury/executionGuard.js";
-import { encodeUnsignedTransaction } from "../src/solana/unsignedTx.js";
+import { encodeUnsignedTransaction } from "./transactionFixture.js";
 
 const intent = (): BoundExecutionIntent => ({
   intentId: "intent-1",

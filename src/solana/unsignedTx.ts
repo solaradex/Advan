@@ -1,7 +1,9 @@
-import { getBase58Decoder, getBase58Encoder, getCompiledTransactionMessageDecoder, getTransactionDecoder } from "@solana/kit";
+import { createHash } from "node:crypto";
+import { getCompiledTransactionMessageCodec, getTransactionDecoder } from "@solana/kit";
 import { GuardError } from "../errors.js";
+import type { SolanaRpc } from "./rpc.js";
 
-const LOOKUP_TABLE_META_SIZE = 56;
+const MAX_PACKET_BYTES = 1232;
 
 export interface AddressLookup {
   lookupTableAddress: string;
@@ -16,55 +18,77 @@ export interface InspectedTransaction {
   lookups: AddressLookup[];
   allZeroSignatures: boolean;
   version: string;
+  messageDigest: string;
+  referenced: ReadonlySet<number>;
+  writable: ReadonlySet<number>;
 }
 
-export function encodeUnsignedTransaction(parts: {
-  signers: string[];
-  writable?: string[];
-  readonly?: string[];
-}): string {
-  const b58 = getBase58Encoder();
-  const raw = (value: string) => Buffer.from(b58.encode(value));
-  const signers = parts.signers.map(raw);
-  const writable = (parts.writable ?? []).map(raw);
-  const readonlyAccounts = (parts.readonly ?? []).map(raw);
-  const accounts = [...signers, ...writable, ...readonlyAccounts];
-  if (accounts.length > 127 || signers.length > 127) {
-    throw new GuardError("test transaction has too many accounts");
-  }
-  const body = Buffer.concat([
-    Buffer.from([signers.length, 0, readonlyAccounts.length]),
-    Buffer.from([accounts.length]),
-    ...accounts,
-    Buffer.alloc(32, 4),
-    Buffer.from([0]),
-  ]);
-  return Buffer.concat([Buffer.from([signers.length]), Buffer.alloc(signers.length * 64, 0), body]).toString("base64");
-}
-
+// Structural checks only. The instruction data still needs program-specific decoding.
 export function inspectUnsignedTransaction(base64: string): InspectedTransaction {
   try {
+    if (typeof base64 !== "string" || base64.length > Math.ceil(MAX_PACKET_BYTES / 3) * 4) {
+      throw new Error("invalid packet");
+    }
     const bytes = Buffer.from(base64, "base64");
-    if (bytes.length < 1 + 64 + 3) throw new Error("transaction is too short");
+    const encoded = bytes.toString("base64");
+    if (bytes.length > MAX_PACKET_BYTES || !bytes[0] || bytes[0] >= 128 ||
+        (base64 !== encoded && base64 !== encoded.replace(/=+$/, ""))) throw new Error("invalid encoding");
+
     const tx = getTransactionDecoder().decode(bytes);
-    const message = getCompiledTransactionMessageDecoder().decode(tx.messageBytes);
-    const signers = Object.keys(tx.signatures);
-    const allZeroSignatures = signers.length > 0 && Object.values(tx.signatures).every((signature) => signature == null);
-    const lookups = readLookups(message);
-    const feePayer = message.staticAccounts[0];
-    if (!feePayer) throw new Error("transaction has no fee payer");
+    const codec = getCompiledTransactionMessageCodec();
+    const message = codec.decode(tx.messageBytes);
+    if (message.version !== "legacy" && message.version !== 0) throw new Error("unsupported version");
+    const messageBytes = Buffer.from(tx.messageBytes);
+    if (!messageBytes.equals(Buffer.from(codec.encode(message)))) throw new Error("non-canonical message");
+
+    const { numSignerAccounts: count, numReadonlySignerAccounts: roSigners,
+      numReadonlyNonSignerAccounts: roOthers } = message.header;
+    const keys = [...message.staticAccounts];
+    const signers = keys.slice(0, count);
+    if (count !== bytes[0] || count !== Object.keys(tx.signatures).length ||
+        roSigners >= count || count + roOthers > keys.length || new Set(keys).size !== keys.length) {
+      throw new Error("invalid header or keys");
+    }
+
+    const lookups: AddressLookup[] = [];
+    const tables = new Set<string>();
+    let total = keys.length;
+    let loadedWritable = 0;
+    for (const row of message.version === 0 ? message.addressTableLookups ?? [] : []) {
+      const { lookupTableAddress, writableIndexes, readonlyIndexes } = row;
+      const indices = [...writableIndexes, ...readonlyIndexes];
+      if (!indices.length || tables.has(lookupTableAddress) || new Set(indices).size !== indices.length) {
+        throw new Error("invalid address lookup");
+      }
+      tables.add(lookupTableAddress);
+      total += indices.length;
+      loadedWritable += writableIndexes.length;
+      lookups.push({ lookupTableAddress, writableIndexes: [...writableIndexes], readonlyIndexes: [...readonlyIndexes] });
+    }
+    if (total > 256 || !message.instructions.length) throw new Error("invalid swap message");
+
+    const referenced = new Set<number>();
+    const writable = new Set<number>();
+    for (let i = 0; i < count - roSigners; i++) writable.add(i);
+    for (let i = count; i < keys.length - roOthers; i++) writable.add(i);
+    for (let i = keys.length; i < keys.length + loadedWritable; i++) writable.add(i);
+    for (const ix of message.instructions) {
+      const program = ix.programAddressIndex;
+      if (program < count || program >= keys.length) throw new Error("invalid program index");
+      writable.delete(program);
+      for (const index of ix.accountIndices ?? []) {
+        if (index >= total) throw new Error("invalid account index");
+        referenced.add(index);
+      }
+    }
     return {
-      feePayer,
-      signers,
-      staticAccounts: [...message.staticAccounts],
-      lookups,
-      allZeroSignatures,
+      feePayer: keys[0], signers, staticAccounts: keys, lookups, referenced, writable,
+      allZeroSignatures: signers.every(key => tx.signatures[key] === null),
       version: String(message.version),
+      messageDigest: createHash("sha256").update(messageBytes).digest("hex"),
     };
-  } catch (error) {
-    if (error instanceof GuardError) throw error;
-    const message = error instanceof Error ? error.message : "decode failed";
-    throw new GuardError(`could not decode swap transaction: ${message}`);
+  } catch {
+    throw new GuardError("Invalid or unsupported Solana swap transaction structure");
   }
 }
 
@@ -79,6 +103,9 @@ export function assertSwapSigners(
   }
   if (!tx.signers.includes(expected.taker)) {
     throw new GuardError(`taker ${expected.taker} is not a required signer (signers: ${tx.signers.join(", ") || "none"})`);
+  }
+  if (!tx.referenced.has(tx.signers.indexOf(expected.taker))) {
+    throw new GuardError("No instruction references the taker");
   }
   if (expected.jupiterz) {
     const marketMakers = tx.signers.filter((signer) => signer !== expected.taker);
@@ -98,57 +125,31 @@ export function assertSwapSigners(
   }
 }
 
-export function lookupTableAddresses(data: Uint8Array): string[] {
-  const decoder = getBase58Decoder();
-  const addresses: string[] = [];
-  for (let offset = LOOKUP_TABLE_META_SIZE; offset + 32 <= data.length; offset += 32) {
-    addresses.push(decoder.decode(data.subarray(offset, offset + 32)));
-  }
-  return addresses;
-}
-
-export async function referralAccountInTransaction(
-  tx: InspectedTransaction,
-  account: string,
-  rpc: { getAccountData(address: string): Promise<Uint8Array | null> },
-): Promise<"present" | "absent" | "unverified"> {
-  if (tx.staticAccounts.includes(account)) return "present";
-  if (tx.lookups.length === 0) return "absent";
-  for (const lookup of tx.lookups) {
-    let data: Uint8Array | null;
-    try {
-      data = await rpc.getAccountData(lookup.lookupTableAddress);
-    } catch {
-      return "unverified";
-    }
-    if (!data) return "unverified";
-    const addresses = lookupTableAddresses(data);
-    for (const index of [...lookup.writableIndexes, ...lookup.readonlyIndexes]) {
-      const loaded = addresses[index];
-      if (!loaded) return "unverified";
-      if (loaded === account) return "present";
+// Address indices follow the static keys, then writable keys from every table,
+// then read-only keys from every table. Resolve even when the referral is static.
+export async function resolveSwapAccounts(
+  tx: InspectedTransaction, rpc: Pick<SolanaRpc, "getLookupTables">,
+): Promise<string[]> {
+  if (!tx.lookups.length) return tx.staticAccounts;
+  const tables = await rpc.getLookupTables(tx.lookups.map(row => row.lookupTableAddress));
+  const keys = [...tx.staticAccounts];
+  const seen = new Set(keys);
+  for (const group of ["writableIndexes", "readonlyIndexes"] as const) {
+    for (const [i, row] of tx.lookups.entries()) {
+      for (const index of row[group]) {
+        const key = tables[i]?.[index];
+        if (!key || seen.has(key)) throw new GuardError("Invalid or duplicate Solana lookup account");
+        seen.add(key);
+        keys.push(key);
+      }
     }
   }
-  return "absent";
+  return keys;
 }
 
-function readLookups(message: { addressTableLookups?: unknown; version?: unknown }): AddressLookup[] {
-  if (message.version !== 0 || !Array.isArray(message.addressTableLookups)) return [];
-  const lookups: AddressLookup[] = [];
-  for (const row of message.addressTableLookups) {
-    if (!row || typeof row !== "object") continue;
-    const record = row as { lookupTableAddress?: unknown; writableIndexes?: unknown; readonlyIndexes?: unknown };
-    if (typeof record.lookupTableAddress !== "string") continue;
-    lookups.push({
-      lookupTableAddress: record.lookupTableAddress,
-      writableIndexes: numberList(record.writableIndexes),
-      readonlyIndexes: numberList(record.readonlyIndexes),
-    });
-  }
-  return lookups;
-}
-
-function numberList(value: unknown): number[] {
-  if (!Array.isArray(value)) return [];
-  return value.filter((item): item is number => typeof item === "number");
+export function referralAccountInTransaction(
+  tx: InspectedTransaction, account: string, keys: string[],
+): "present" | "absent" {
+  const index = keys.indexOf(account);
+  return tx.referenced.has(index) && tx.writable.has(index) ? "present" : "absent";
 }
