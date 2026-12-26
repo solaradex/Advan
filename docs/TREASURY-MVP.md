@@ -110,3 +110,31 @@ safety. The preview never reserves funds, consumes approval or releases bytes.
 
 Layout references: [RouteV2](https://carbon.sevenlabs.org/decoders/jupiter-swap)
 and [route step fields](https://www.nolimitnodes.com/products/program-streams/jupiter_swap/route_v2).
+
+## Live account checks for the direct preview
+
+After building, run `node scripts/check-raydium.mjs` for a read-only mainnet
+SOL/USDC pool diagnostic. Optionally append a public wallet address to check
+both existing classic wrapped SOL and USDC associated accounts. This sends
+account addresses to SOLANA_RPC_URL (default public mainnet RPC). Never pass
+a private key. This diagnostic does not inspect a transaction or fee transfer.
+
+`previewDirectRouteWithAccounts` requires independent terms and a recent
+minimum slot from a trusted server. It checks the direct preview, then accepts
+only the pinned Raydium AMM v4 SOL/USDC pool in either direction. The only
+candidate tail is the AMM program followed by eight compact SwapBaseInV2
+accounts with exact privileges. Fee-bearing routes, extra accounts, temporary
+account setup and cleanup, and legacy market account layouts are unsupported.
+One confirmed getMultipleAccounts response covers program, pool, mints, vaults
+and both trader token accounts. Address table resolution is a separate read.
+Missing accounts, delegated or frozen accounts, explicit close authorities and
+insufficient input balance stop the live preview. The RPC must be trusted.
+
+The result is an observation at a slot. Recheck before handoff. This cannot
+prove inner calls, program code identity, fees or settlement. Neither preview
+authorizes execution or changes the public builder. No signing or broadcast.
+
+References: [Raydium pool accounts](https://docs.raydium.io/products/amm-v4/accounts),
+[compact swap](https://docs.raydium.io/products/amm-v4/instructions),
+[pool pins](https://github.com/raydium-io/raydium-ui/blob/master/src/utils/pools.ts),
+[Solana RPC](https://solana.com/docs/rpc/http/getmultipleaccounts).

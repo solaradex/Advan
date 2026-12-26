@@ -1,3 +1,4 @@
+import { checkPoolSnapshot, checkRemaining } from "./raydiumAccounts.js";
 import { TOKEN_PROGRAM_ID } from "../constants.js";
 import { GuardError } from "../errors.js";
 import { associatedTokenAddress } from "../jupiter/referralPda.js";
@@ -52,6 +53,29 @@ function readDirectRoute(bytes: Uint8Array) {
 export async function previewDirectRoute(
   base64: string, expectation: Readonly<RouteExpectation>, rpc: Pick<SolanaRpc, "getLookupTables">,
 ) {
+  return (await inspectRoute(base64, expectation, rpc)).preview;
+}
+
+// Internal only. An independently observed minimum slot bounds snapshot age.
+export async function previewDirectRouteWithAccounts(
+  base64: string, expectation: Readonly<RouteExpectation>,
+  rpc: Pick<SolanaRpc, "getLookupTables" | "readRouteAccounts">, minContextSlot: number,
+) {
+  const expected = { ...expectation };
+  const { preview, roles } = await inspectRoute(base64, expected, rpc);
+  const { unverifiedRemainingAccounts, ...summary } = preview;
+  if (preview.platformFeeBps !== 0) throw new GuardError("Fee-bearing account layouts are not verified");
+  checkRemaining(unverifiedRemainingAccounts, roles, expected.wallet, preview.source, preview.destination);
+  const snapshot = await checkPoolSnapshot(rpc, minContextSlot, {
+    wallet: expected.wallet, input: expected.inputMint, output: expected.outputMint,
+    source: preview.source, destination: preview.destination, amount: BigInt(preview.inAmount),
+  });
+  return { ...summary, ...snapshot, authorized: false as const };
+}
+
+async function inspectRoute(
+  base64: string, expectation: Readonly<RouteExpectation>, rpc: Pick<SolanaRpc, "getLookupTables">,
+) {
   const expected = { ...expectation };
   const tx = inspectUnsignedTransaction(base64);
   assertSwapSigners(tx, { taker: expected.wallet, jupiterz: false });
@@ -88,8 +112,9 @@ export async function previewDirectRoute(
   if (accounts[1] !== source || accounts[2] !== destination) {
     throw new GuardError("Source or destination differs from the wallet's associated token account");
   }
-  return {
+  const preview = {
     kind: "route_preview" as const, authorized: false as const, messageDigest: tx.messageDigest,
     ...terms, source, destination, unverifiedRemainingAccounts: accounts.slice(10),
   };
+  return { preview, roles: indices.slice(10).map(i => tx.writable.has(i)) };
 }

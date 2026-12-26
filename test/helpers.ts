@@ -90,6 +90,7 @@ export function toolContext(config: AppConfig, jupiter: JupiterClient, log = new
     async accountExists() {
       return "unknown";
     },
+    async readRouteAccounts() { throw new Error("Unexpected route snapshot"); },
     async getLookupTables() {
       throw new Error("Unexpected address lookup");
     },

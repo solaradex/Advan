@@ -26,7 +26,14 @@ export interface LargestAccount {
   decimals: number;
 }
 
+export interface SnapshotRow {
+  owner: string;
+  executable: boolean;
+  bytes: Buffer;
+}
+
 export interface SolanaRpc {
+  readRouteAccounts(keys: string[], minContextSlot: number): Promise<{ slot: number; rows: SnapshotRow[] }>;
   getBalance(owner: string): Promise<bigint>;
   getMint(mint: string): Promise<MintAccount | null>;
   getTokenAccountsByOwner(owner: string, programId: string): Promise<TokenHolding[]>;
@@ -42,6 +49,7 @@ export function createSolanaRpc(rpcUrl: string, timeoutMs: number, fetchImpl: ty
     try {
       response = await fetchImpl(rpcUrl, {
         method: "POST",
+        redirect: "error",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
         signal: AbortSignal.timeout(timeoutMs),
@@ -110,6 +118,29 @@ export function createSolanaRpc(rpcUrl: string, timeoutMs: number, fetchImpl: ty
         return result.value != null;
       } catch {
         return "unknown";
+      }
+    },
+    async readRouteAccounts(keys, minContextSlot) {
+      try {
+        if (!keys.length || keys.length > 100 || !Number.isSafeInteger(minContextSlot) || minContextSlot < 0) {
+          throw new Error();
+        }
+        const { context, value } = await call<{ context: { slot: number }; value: (LookupAccount | null)[] }>(
+          "getMultipleAccounts", [keys, { encoding: "base64", commitment: "confirmed", minContextSlot }],
+        );
+        if (!Number.isSafeInteger(context.slot) || context.slot < minContextSlot ||
+            !Array.isArray(value) || value.length !== keys.length) throw new Error();
+        const rows = value.map(row => {
+          if (!row || typeof row.owner !== "string" || typeof row.executable !== "boolean" ||
+              !Array.isArray(row.data) || row.data.length !== 2 || row.data[1] !== "base64" ||
+              typeof row.data[0] !== "string" || row.data[0].length > 1004) throw new Error();
+          const bytes = Buffer.from(row.data[0], "base64");
+          if (bytes.toString("base64") !== row.data[0]) throw new Error();
+          return { owner: row.owner, executable: row.executable, bytes };
+        });
+        return { slot: context.slot, rows };
+      } catch {
+        throw new UpstreamError("Unable to read the complete Solana route account snapshot");
       }
     },
     async getLookupTables(addresses) {
