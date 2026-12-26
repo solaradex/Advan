@@ -19,6 +19,11 @@ export interface InspectedTransaction {
   allZeroSignatures: boolean;
   version: string;
   messageDigest: string;
+  instructions: readonly {
+    programIndex: number;
+    accountIndices: readonly number[];
+    data: Uint8Array;
+  }[];
   referenced: ReadonlySet<number>;
   writable: ReadonlySet<number>;
 }
@@ -83,6 +88,11 @@ export function inspectUnsignedTransaction(base64: string): InspectedTransaction
     }
     return {
       feePayer: keys[0], signers, staticAccounts: keys, lookups, referenced, writable,
+      instructions: message.instructions.map(ix => ({
+        programIndex: ix.programAddressIndex,
+        accountIndices: [...(ix.accountIndices ?? [])],
+        data: Uint8Array.from(ix.data ?? []),
+      })),
       allZeroSignatures: signers.every(key => tx.signatures[key] === null),
       version: String(message.version),
       messageDigest: createHash("sha256").update(messageBytes).digest("hex"),

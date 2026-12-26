@@ -20,10 +20,14 @@ export async function referralTokenAccountAddress(
   mint: string,
   tokenProgram: string = TOKEN_PROGRAM_ID,
 ): Promise<string> {
+  return associatedTokenAddress(referralAccount, mint, tokenProgram);
+}
+
+export async function associatedTokenAddress(owner: string, mint: string, tokenProgram: string): Promise<string> {
   const [ata] = await getProgramDerivedAddress({
     programAddress: address(ASSOCIATED_TOKEN_PROGRAM_ID),
     seeds: [
-      encoder.encode(address(referralAccount)),
+      encoder.encode(address(owner)),
       encoder.encode(address(tokenProgram)),
       encoder.encode(address(mint)),
     ],

@@ -90,3 +90,23 @@ Use `TreasuryPgAdapter.reserveExposure` only from a trusted server with a valida
 Retry the same request with the same key while reserved. A changed policy version or UTC day blocks reuse and invalidates pending or approved bindings. Rejection and expiry can still release them. If binding fails, reconcile any ambiguous result and release unbound reservations. Reservation and binding currently use separate transactions.
 
 This migration leaves the simulation API and swap tools unchanged. It neither validates the origin of the amount and session nor enables execution. Before deployment test against a disposable database with the same private schema availability, grants and role ownership as the target. Do not skip the PostgreSQL suite.
+
+## Internal direct route preview
+
+Use `previewDirectRoute` for offline comparison against independently supplied
+expectations. It accepts one unsigned Jupiter V6 `route_v2` instruction, one
+Raydium step (variant 7, 10,000 bps, indices 0 to 1), classic SPL Token mints,
+the wallet's derived associated token addresses and no alternate destination.
+It compares integer input and quote amounts, slippage, the rounded-down output
+floor and platform fee. Positive-slippage fees must be zero. Setup, cleanup,
+compute budget, shared accounts, split routes and other layouts are out of scope.
+
+The result always sets `authorized` to false. This preview has no public route
+and leaves HTTP and MCP behavior unchanged. The tests use synthetic packets.
+Before relying on a route, independently verify live token account state and
+ownership, remaining exchange accounts, actual fees, inner program calls and
+balance changes. A matching address or digest alone cannot establish execution
+safety. The preview never reserves funds, consumes approval or releases bytes.
+
+Layout references: [RouteV2](https://carbon.sevenlabs.org/decoders/jupiter-swap)
+and [route step fields](https://www.nolimitnodes.com/products/program-streams/jupiter_swap/route_v2).
