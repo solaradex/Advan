@@ -15,6 +15,7 @@ import { walletPortfolio } from "../tools/portfolio.js";
 import { tokenRisk } from "../tools/tokenRisk.js";
 import { SERVICE_NAME, VERSION } from "../version.js";
 import { createMcpServer } from "../mcp/server.js";
+import { registerTreasury, treasuryHealthProbe } from "./treasury.js";
 import { httpDiscovery, type X402Runtime } from "../x402/setup.js";
 
 export interface AppOptions {
@@ -49,8 +50,8 @@ export function createApp(options: AppOptions): Express {
     const origin = ctx.config.corsOrigin;
     if (origin) {
       res.setHeader("Access-Control-Allow-Origin", origin);
-      res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
-      res.setHeader("Access-Control-Allow-Headers", "Content-Type, Accept, PAYMENT-SIGNATURE, X-PAYMENT");
+      res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
+      res.setHeader("Access-Control-Allow-Headers", "Content-Type, Accept, Authorization, PAYMENT-SIGNATURE, X-PAYMENT");
       res.setHeader("Access-Control-Expose-Headers", "PAYMENT-REQUIRED, PAYMENT-RESPONSE");
       if (origin !== "*") res.setHeader("Vary", "Origin");
     }
@@ -140,6 +141,9 @@ export function createApp(options: AppOptions): Express {
         tokenRisk: "POST /v1/token_risk",
         portfolio: "POST /v1/wallet_portfolio",
         mcp: "POST /mcp",
+        treasuryEvaluate: "POST /v1/treasury/evaluate (authenticated, evaluation only)",
+        treasuryPolicies: "PUT/GET /v1/treasury/policies/:id",
+        treasuryApprovals: "GET /v1/treasury/approvals; POST /v1/treasury/approvals/:id/decision",
       },
     });
   });
@@ -148,7 +152,8 @@ export function createApp(options: AppOptions): Express {
     res.status(200).json({ status: "ok" });
   });
 
-  app.get("/health", (_req, res) => {
+  const checkTreasury = treasuryHealthProbe();
+  app.get("/health", async (_req, res) => {
     const facilitator = x402?.facilitator.health();
     res.json({
       status: "ok",
@@ -156,6 +161,8 @@ export function createApp(options: AppOptions): Express {
       version: VERSION,
       time: new Date().toISOString(),
       checks: {
+        treasuryStorage: "supabase-postgres",
+        treasuryDatabase: await checkTreasury(),
         referralConfigured: Boolean(ctx.config.referral.account),
         referralFeeBps: ctx.config.referral.feeBps,
         feeCheckMode: ctx.config.feeCheckMode,
@@ -183,6 +190,8 @@ export function createApp(options: AppOptions): Express {
     }
     res.json(summarizeUsage(readUsageEvents(ctx.config.usageLogPath)));
   });
+
+  registerTreasury(app);
 
   app.post("/v1/get_quote", async (req, res, next) => {
     try {

@@ -1,3 +1,4 @@
+import { getBase58Decoder } from "@solana/kit";
 import { UpstreamError } from "../errors.js";
 
 export interface MintAccount {
@@ -25,14 +26,21 @@ export interface LargestAccount {
   decimals: number;
 }
 
+export interface SnapshotRow {
+  owner: string;
+  executable: boolean;
+  bytes: Buffer;
+}
+
 export interface SolanaRpc {
+  readRouteAccounts(keys: string[], minContextSlot: number): Promise<{ slot: number; rows: SnapshotRow[] }>;
   getBalance(owner: string): Promise<bigint>;
   getMint(mint: string): Promise<MintAccount | null>;
   getTokenAccountsByOwner(owner: string, programId: string): Promise<TokenHolding[]>;
   getTokenLargestAccounts(mint: string): Promise<LargestAccount[]>;
   /** `unknown` means the RPC call failed. Callers must not treat that as "missing". */
   accountExists(address: string): Promise<boolean | "unknown">;
-  getAccountData(address: string): Promise<Uint8Array | null>;
+  getLookupTables(addresses: string[]): Promise<string[][]>;
 }
 
 export function createSolanaRpc(rpcUrl: string, timeoutMs: number, fetchImpl: typeof fetch = fetch): SolanaRpc {
@@ -41,6 +49,7 @@ export function createSolanaRpc(rpcUrl: string, timeoutMs: number, fetchImpl: ty
     try {
       response = await fetchImpl(rpcUrl, {
         method: "POST",
+        redirect: "error",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
         signal: AbortSignal.timeout(timeoutMs),
@@ -111,16 +120,66 @@ export function createSolanaRpc(rpcUrl: string, timeoutMs: number, fetchImpl: ty
         return "unknown";
       }
     },
-    async getAccountData(address) {
-      const result = await call<{ value: { data?: [string, string] } | null }>("getAccountInfo", [
-        address,
-        { encoding: "base64" },
-      ]);
-      const encoded = result.value?.data?.[0];
-      if (!encoded) return null;
-      return Buffer.from(encoded, "base64");
+    async readRouteAccounts(keys, minContextSlot) {
+      try {
+        if (!keys.length || keys.length > 100 || !Number.isSafeInteger(minContextSlot) || minContextSlot < 0) {
+          throw new Error();
+        }
+        const { context, value } = await call<{ context: { slot: number }; value: (LookupAccount | null)[] }>(
+          "getMultipleAccounts", [keys, { encoding: "base64", commitment: "confirmed", minContextSlot }],
+        );
+        if (!Number.isSafeInteger(context.slot) || context.slot < minContextSlot ||
+            !Array.isArray(value) || value.length !== keys.length) throw new Error();
+        const rows = value.map(row => {
+          if (!row || typeof row.owner !== "string" || typeof row.executable !== "boolean" ||
+              !Array.isArray(row.data) || row.data.length !== 2 || row.data[1] !== "base64" ||
+              typeof row.data[0] !== "string" || row.data[0].length > 1004) throw new Error();
+          const bytes = Buffer.from(row.data[0], "base64");
+          if (bytes.toString("base64") !== row.data[0]) throw new Error();
+          return { owner: row.owner, executable: row.executable, bytes };
+        });
+        return { slot: context.slot, rows };
+      } catch {
+        throw new UpstreamError("Unable to read the complete Solana route account snapshot");
+      }
+    },
+    async getLookupTables(addresses) {
+      try {
+        const { context, value } = await call<{ context: { slot: number }; value: (LookupAccount | null)[] }>(
+          "getMultipleAccounts", [addresses, { encoding: "base64", commitment: "confirmed" }],
+        );
+        if (!Number.isSafeInteger(context.slot) || context.slot < 0 ||
+            !Array.isArray(value) || value.length !== addresses.length) throw new Error("invalid snapshot");
+        return value.map(row => lookupTableAddresses(row, BigInt(context.slot)));
+      } catch {
+        throw new UpstreamError("Unable to verify Solana address lookup tables");
+      }
     },
   };
+}
+
+interface LookupAccount {
+  owner: string;
+  executable: boolean;
+  data: [string, string];
+}
+
+// Solana LookupTableMeta occupies the first 56 bytes. Conservatively decline
+// deactivating tables and ignore addresses added during the snapshot slot.
+function lookupTableAddresses(row: LookupAccount | null, slot: bigint): string[] {
+  if (row?.owner !== "AddressLookupTab1e1111111111111111111111111" || row.executable !== false ||
+      !Array.isArray(row.data) || row.data[1] !== "base64" || typeof row.data[0] !== "string" ||
+      row.data[0].length > Math.ceil((56 + 256 * 32) / 3) * 4) throw new Error("invalid lookup account");
+  const bytes = Buffer.from(row.data[0], "base64");
+  const count = (bytes.length - 56) / 32;
+  if (bytes.toString("base64") !== row.data[0] || !Number.isInteger(count) || count < 1 || count > 256 ||
+      bytes.readUInt32LE(0) !== 1 || bytes.readBigUInt64LE(4) !== 0xffffffffffffffffn ||
+      bytes[21] > 1 || bytes[20] > count) throw new Error("invalid lookup metadata");
+  const extended = bytes.readBigUInt64LE(12);
+  if (extended > slot) throw new Error("inconsistent snapshot");
+  const active = extended === slot ? bytes[20] : count;
+  const decoder = getBase58Decoder();
+  return Array.from({ length: active }, (_, i) => decoder.decode(bytes.subarray(56 + 32 * i, 56 + 32 * (i + 1))));
 }
 
 interface RpcAccount {

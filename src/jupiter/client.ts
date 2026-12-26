@@ -113,11 +113,13 @@ function parseOrder(body: unknown): OrderResponse {
     : undefined;
   return {
     transaction: typeof body.transaction === "string" ? body.transaction : body.transaction == null ? null : null,
+    swapMode: typeof body.swapMode === "string" ? body.swapMode : undefined,
+    taker: typeof body.taker === "string" ? body.taker : null,
     requestId: typeof body.requestId === "string" ? body.requestId : undefined,
     inAmount: body.inAmount,
     outAmount: body.outAmount,
     otherAmountThreshold: typeof body.otherAmountThreshold === "string" ? body.otherAmountThreshold : undefined,
-    slippageBps: numberOrUndefined(body.slippageBps),
+    slippageBps: typeof body.slippageBps === "number" ? body.slippageBps : undefined,
     priceImpactPct: body.priceImpactPct == null ? undefined : String(body.priceImpactPct),
     routePlan: Array.isArray(body.routePlan) ? (body.routePlan as OrderResponse["routePlan"]) : undefined,
     router: typeof body.router === "string" ? body.router : undefined,

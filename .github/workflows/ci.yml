@@ -7,15 +7,58 @@ on:
 jobs:
   check:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: advan_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
           cache: npm
       - run: npm ci
       - run: npm run lint
       - run: npm run typecheck
       - run: npm test
+        env:
+          TREASURY_TEST_DATABASE_URL: postgres://postgres:advan_ci@127.0.0.1:5432/postgres
       - run: npm run build
       - run: node scripts/check-pack-bin.mjs
+      - run: docker build --tag advan:ci .
+
+      - name: Docker runtime smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          trap 'docker logs advan-smoke || true; docker rm -f advan-smoke || true' EXIT
+
+          docker run -d \
+            --name advan-smoke \
+            -p 127.0.0.1:8787:8787 \
+            -e HOST=0.0.0.0 \
+            -e PORT=8787 \
+            advan:ci
+
+          for attempt in $(seq 1 60); do
+            if [ "$(docker inspect -f '{{.State.Running}}' advan-smoke)" != "true" ]; then
+              echo "ERROR: Container exited during startup."
+              exit 1
+            fi
+
+            if curl -fsS --max-time 2 http://127.0.0.1:8787/healthz; then
+              echo "SUCCESS: Container health check passed."
+              exit 0
+            fi
+
+            sleep 2
+          done
+
+          echo "ERROR: Container failed health verification."
+          exit 1

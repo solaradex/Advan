@@ -25,6 +25,8 @@ export function testConfig(extra: NodeJS.ProcessEnv = {}): AppConfig {
 export function orderResponse(overrides: Partial<OrderResponse> = {}): OrderResponse {
   return {
     transaction: null,
+    swapMode: "ExactIn",
+    taker: overrides.transaction ? REFERRAL : null,
     requestId: "req-1",
     inAmount: "100000000",
     outAmount: "10000000",
@@ -88,8 +90,9 @@ export function toolContext(config: AppConfig, jupiter: JupiterClient, log = new
     async accountExists() {
       return "unknown";
     },
-    async getAccountData() {
-      return null;
+    async readRouteAccounts() { throw new Error("Unexpected route snapshot"); },
+    async getLookupTables() {
+      throw new Error("Unexpected address lookup");
     },
   };
   return {

@@ -171,6 +171,7 @@ Cursor `.cursor/mcp.json` uses the same `mcpServers` object. During development 
 | POST | `/v1/build_swap_tx` | quote fields plus `taker`, optional `selfBroadcast`, optional `receiver` |
 | POST | `/v1/token_risk` | `{ "mint" }` |
 | POST | `/v1/wallet_portfolio` | `{ "owner" }` |
+| POST | `/v1/treasury/evaluate` | `{ "policyId": "ops", "intent": {...} }` — deterministic policy evaluation; never signs or broadcasts |
 | POST | `/mcp` | Streamable HTTP MCP (stateless JSON responses) |
 
 `amount` is an integer string in base units. Addresses are base58. `slippageBps` is an integer 0–10000, then capped by `MAX_SLIPPAGE_BPS`.
@@ -263,3 +264,10 @@ These are configuration, not hardcoded wallets:
 - **Self-broadcast default** is off so JupiterZ can compete. Turn `SWAP_SELF_BROADCAST_DEFAULT` on if every client broadcasts its own transaction.
 - **`FEE_CHECK_MODE`** defaults to `fail`. Use `warn` only if you would rather return a transaction whose integrator fee did not stick.
 - **`X402_PRICE_GUARD`** defaults to `warn`. Set `refuse` in production if a too-low price should stop the process.
+
+
+## Advan Treasury
+
+The HTTP treasury routes use Supabase Auth and PostgreSQL. Administrators save versioned policies and evaluate proposed trades. Approvers review and decide requests. Every change is recorded with its audit entry in one database transaction. Use a stable intent ID for safe retries.
+
+See [Treasury setup and file migration](docs/TREASURY-MVP.md) for server secrets, endpoint permissions, PostgreSQL testing and data migration. Storage outages stop treasury operations. Review decisions are advisory and cannot release a transaction. The general swap tools remain unsigned and independent of review state.

@@ -1,0 +1,3 @@
+# Preserve Linux line endings for shell scripts and Dockerfiles.
+*.sh text eol=lf
+Dockerfile text eol=lf

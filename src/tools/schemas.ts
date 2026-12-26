@@ -7,7 +7,7 @@ const pubkeySchema = z
 const amountSchema = z
   .string()
   .regex(/^[0-9]{1,40}$/, "amount must be a base-unit integer")
-  .refine((value) => BigInt(value) > 0n, "amount must be greater than 0");
+  .refine((value) => /[1-9]/.test(value), "amount must be greater than 0");
 
 export const quoteSchema = z
   .object({

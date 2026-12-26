@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { WSOL_MINT, USDC_MAINNET_MINT } from "../src/constants.js";
 import { FeeCheckError, GuardError } from "../src/errors.js";
 import { MemoryUsageLogger } from "../src/log.js";
-import { encodeUnsignedTransaction } from "../src/solana/unsignedTx.js";
+import { encodeUnsignedTransaction } from "./transactionFixture.js";
 import { buildSwapTx } from "../src/tools/buildSwap.js";
 import { getQuote } from "../src/tools/getQuote.js";
 import { walletPortfolio } from "../src/tools/portfolio.js";

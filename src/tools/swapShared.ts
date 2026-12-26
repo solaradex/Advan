@@ -1,10 +1,39 @@
 import type { AppConfig } from "../config.js";
-import { FeeCheckError, GuardError } from "../errors.js";
+import { FeeCheckError, GuardError, UpstreamError } from "../errors.js";
 import { assertInputAmount, assertPriceImpact, assertResponseSlippage, assertSlippageInput, assertTradeUsd, usdValue } from "../guards.js";
 import { evaluateOrderFees, isUnconfiguredMintFailure, type FeeCheck } from "../jupiter/fees.js";
 import type { OrderParams, OrderResponse } from "../jupiter/types.js";
 import { nowIso } from "../log.js";
 import type { ToolContext } from "./context.js";
+
+function baseUnits(value: string | undefined): bigint {
+  if (typeof value !== "string" || !/^[0-9]{1,40}$/.test(value) || !/[1-9]/.test(value)) {
+    throw new UpstreamError("Jupiter returned an invalid or missing token quantity");
+  }
+  return BigInt(value);
+}
+
+// This checks Jupiter's order metadata only. The message itself still needs
+// independent instruction and account verification before treasury use.
+function assertOrderMatches(order: OrderResponse, request: OrderParams): void {
+  if (order.swapMode !== "ExactIn" || order.inputMint !== request.inputMint ||
+      order.outputMint !== request.outputMint || baseUnits(order.inAmount) !== BigInt(request.amount)) {
+    throw new UpstreamError("Jupiter order does not match the requested exact input and token pair");
+  }
+  if (request.taker && order.taker !== request.taker) {
+    throw new UpstreamError("Jupiter order does not match the requested taker");
+  }
+  const bps = order.slippageBps;
+  if (bps == null || !Number.isInteger(bps) || bps < 0 || bps > (request.slippageBps ?? 10_000)) {
+    throw new UpstreamError("Jupiter order has invalid slippage or exceeds the requested tolerance");
+  }
+  const output = baseUnits(order.outAmount);
+  const minimum = baseUnits(order.otherAmountThreshold);
+  // Round down only once, in integer output token units.
+  if (minimum > output || minimum < output * BigInt(10_000 - bps) / 10_000n) {
+    throw new UpstreamError("Jupiter minimum output is inconsistent with the quoted amount and slippage");
+  }
+}
 
 export async function guardedOrder(
   ctx: ToolContext,
@@ -45,6 +74,7 @@ export async function guardedOrder(
   }
   if (params.selfBroadcast) orderParams.excludeRouters = "jupiterz";
   const order = await ctx.jupiter.order(orderParams);
+  assertOrderMatches(order, orderParams);
   assertResponseSlippage(order.slippageBps, limits.maxSlippageBps);
   const priceImpactPercent = assertPriceImpact(order.priceImpactPct, limits.maxPriceImpactPct);
   return { order, priceImpactPercent };
